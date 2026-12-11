@@ -1368,7 +1368,7 @@ function onSaved() {
         <EngineCenter v-if="activeTab === 'engines'" />
 
         <!-- ====== 权限体检 ====== -->
-        <section v-if="isMac" v-show="activeTab === 'permissions'" class="settings-page">
+        <section v-if="isMac && activeTab === 'permissions'" class="settings-page">
           <header class="settings-page-hero">
             <div class="settings-page-hero-copy">
               <div class="settings-page-eyebrow">{{ $t('settings.settingsKicker') }}</div>
