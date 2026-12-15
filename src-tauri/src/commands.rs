@@ -158,16 +158,21 @@ async fn run_terminal_script(script: String) -> Result<(), String> {
 
 /// 静默检测主 app 账本的各项系统权限（零弹窗）
 #[tauri::command]
-pub fn check_system_permissions() -> serde_json::Value {
-    serde_json::json!({
-        "automationTerminal": crate::tcc::check_automation("com.apple.Terminal", false),
-        "accessibility": crate::tcc::check_accessibility(),
-        "screenCapture": crate::tcc::check_screen_capture(),
-        "fullDiskAccess": crate::tcc::check_full_disk_access(),
-        // 本地网络没有静默查询 API。这里只返回本进程缓存，避免打开设置页时
-        // 未经用户操作就触发系统授权提示；显式检测走下方独立 command。
-        "localNetwork": crate::tcc::cached_local_network(),
+pub async fn check_system_permissions() -> Result<serde_json::Value, String> {
+    // Apple Events can block even when the check does not ask for permission.
+    tauri::async_runtime::spawn_blocking(|| {
+        serde_json::json!({
+            "automationTerminal": crate::tcc::check_automation("com.apple.Terminal", false),
+            "accessibility": crate::tcc::check_accessibility(),
+            "screenCapture": crate::tcc::check_screen_capture(),
+            "fullDiskAccess": crate::tcc::check_full_disk_access(),
+            // 本地网络没有静默查询 API。这里只返回本进程缓存，避免打开设置页时
+            // 未经用户操作就触发系统授权提示；显式检测走下方独立 command。
+            "localNetwork": crate::tcc::cached_local_network(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 用户明确点击“重新检测”后执行一次快速本地网络探测。
