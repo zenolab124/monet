@@ -273,6 +273,7 @@ const agentLogsStats = computed(() => {
 type Tab = 'appearance' | 'channels' | 'agent' | 'engines' | 'permissions' | 'extensions' | 'lab' | 'system'
 const { isMac } = usePlatform()
 const activeTab = ref<Tab>('system')
+const permissionsVisited = ref(false)
 
 const editing = ref<'new' | ChannelInfo | null>(null)
 /** official 渠道轻量编辑(仅默认模型/思考强度两字段) */
@@ -776,7 +777,11 @@ function onSaved() {
       <button :class="['side-item', { active: activeTab === 'extensions' }]" @click="activeTab = 'extensions'">
         <span class="i-carbon-plug w-3.5 h-3.5" />{{ $t('settings.extensions') }}
       </button>
-      <button v-if="isMac" :class="['side-item', { active: activeTab === 'permissions' }]" @click="activeTab = 'permissions'">
+      <button
+        v-if="isMac"
+        :class="['side-item', { active: activeTab === 'permissions' }]"
+        @click="permissionsVisited = true; activeTab = 'permissions'"
+      >
         <span class="i-carbon-security w-3.5 h-3.5" />{{ $t('settings.permissionsNav') }}
       </button>
     </nav>
@@ -1368,7 +1373,7 @@ function onSaved() {
         <EngineCenter v-if="activeTab === 'engines'" />
 
         <!-- ====== 权限体检 ====== -->
-        <section v-if="isMac && activeTab === 'permissions'" class="settings-page">
+        <section v-if="isMac && permissionsVisited" v-show="activeTab === 'permissions'" class="settings-page">
           <header class="settings-page-hero">
             <div class="settings-page-hero-copy">
               <div class="settings-page-eyebrow">{{ $t('settings.settingsKicker') }}</div>
