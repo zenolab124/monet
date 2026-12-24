@@ -199,6 +199,12 @@
     "netcheckRunning": "Checking…"
   },
   "archive": {
+    "keywordSearch": "Search local archive…",
+    "keywordSearching": "Searching…",
+    "keywordFailed": "Could not search these sessions.",
+    "keywordNoLocal": "No searchable local sessions in this scope.",
+    "keywordResults": "Matching sessions: {count}",
+    "keywordPartial": " Some results may be missing (limit or search error).",
     "remoteSyncing": "{alias} syncing {done} / {total}",
     "remoteListing": "{alias} listing remote sessions…",
     "projects": "Projects",

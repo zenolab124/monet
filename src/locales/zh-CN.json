@@ -199,6 +199,12 @@
     "netcheckRunning": "检测中…"
   },
   "archive": {
+    "keywordSearch": "搜索本机档案…",
+    "keywordSearching": "正在搜索…",
+    "keywordFailed": "无法搜索这些会话。",
+    "keywordNoLocal": "当前范围没有可搜索的本机会话。",
+    "keywordResults": "匹配会话：{count}",
+    "keywordPartial": " 部分结果可能因数量限制或查询失败而未显示。",
     "remoteSyncing": "{alias} 同步中 {done} / {total}",
     "remoteListing": "{alias} 正在列出远端会话…",
     "projects": "项目",

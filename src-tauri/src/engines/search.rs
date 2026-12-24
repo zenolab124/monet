@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -46,19 +47,42 @@ pub async fn documents_for_project(
     source: &dyn SessionSource,
     project: ProjectRef,
     sessions: Vec<CoreSessionSummary>,
+    session_ids: Option<&HashSet<String>>,
 ) -> EngineResult<Vec<SearchDocument>> {
-    load_project_shard(&project);
-    let mut documents = Vec::with_capacity(sessions.len());
-    let mut shard_entries = HashMap::with_capacity(sessions.len());
+    let path = shard_path(&project);
+    cache_project_documents(&project, &path, sessions, session_ids, |session| {
+        source.build_search_document(session)
+    })
+    .await
+}
+
+async fn cache_project_documents<F>(
+    project: &ProjectRef,
+    path: &Path,
+    sessions: Vec<CoreSessionSummary>,
+    session_ids: Option<&HashSet<String>>,
+    build_document: impl Fn(SessionRef) -> F,
+) -> EngineResult<Vec<SearchDocument>>
+where
+    F: Future<Output = EngineResult<SearchDocument>>,
+{
+    load_project_shard(project, path);
+    let mut documents = Vec::with_capacity(
+        session_ids.map_or(sessions.len(), |ids| ids.len().min(sessions.len())),
+    );
+    let mut shard_entries = HashMap::new();
     let mut changed = false;
 
     for summary in sessions {
         let session = summary.reference;
+        if session_ids.is_some_and(|ids| !ids.contains(session.native_id())) {
+            continue;
+        }
         let stamp = summary.updated_at;
         let entry = match cached_entry(&session) {
             Some(entry) if cache_entry_matches(&entry, stamp.as_deref()) => entry,
             _ => {
-                let mut document = source.build_search_document(session.clone()).await?;
+                let mut document = build_document(session.clone()).await?;
                 if document.text.chars().count() > MAX_DOCUMENT_CHARS {
                     document.text = document.text.chars().take(MAX_DOCUMENT_CHARS).collect();
                 }
@@ -72,11 +96,15 @@ pub async fn documents_for_project(
         };
         insert(session.clone(), entry.clone());
         documents.push(entry.document.clone());
-        shard_entries.insert(session.storage_key(), entry);
+        if session_ids.is_none() {
+            shard_entries.insert(session.storage_key(), entry);
+        }
     }
 
-    if changed || project_members_changed(&project, &shard_entries) {
-        persist_project_shard(&project, shard_entries)?;
+    // Scoped reads may populate the in-memory cache, but are not a complete
+    // project inventory. Leave its persisted shard untouched.
+    if session_ids.is_none() && (changed || project_shard_changed(project, path, &shard_entries)) {
+        persist_project_shard(project, path, shard_entries)?;
     }
     Ok(documents)
 }
@@ -141,7 +169,7 @@ fn remove(cache: &mut SearchCache, session: &SessionRef) {
     cache.order.retain(|candidate| candidate != session);
 }
 
-fn load_project_shard(project: &ProjectRef) {
+fn load_project_shard(project: &ProjectRef, path: &Path) {
     {
         let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
         let cache = guard.get_or_insert_with(SearchCache::default);
@@ -149,7 +177,7 @@ fn load_project_shard(project: &ProjectRef) {
             return;
         }
     }
-    let Some(shard) = fs::read_to_string(shard_path(project))
+    let Some(shard) = fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<ShardFile>(&content).ok())
         .filter(|shard| {
@@ -167,24 +195,30 @@ fn load_project_shard(project: &ProjectRef) {
     }
 }
 
-fn project_members_changed(
+fn project_shard_changed(
     project: &ProjectRef,
+    path: &Path,
     current: &HashMap<String, CachedDocument>,
 ) -> bool {
-    fs::read_to_string(shard_path(project))
+    fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<ShardFile>(&content).ok())
         .map(|shard| {
             shard.version != CACHE_VERSION
                 || shard.project_key != project.storage_key()
-                || shard.entries.keys().collect::<HashSet<_>>()
-                    != current.keys().collect::<HashSet<_>>()
+                || shard.entries.len() != current.len()
+                || current.iter().any(|(key, entry)| {
+                    shard.entries.get(key).map_or(true, |persisted| {
+                        persisted.stamp != entry.stamp || persisted.document != entry.document
+                    })
+                })
         })
         .unwrap_or(true)
 }
 
 fn persist_project_shard(
     project: &ProjectRef,
+    path: &Path,
     mut entries: HashMap<String, CachedDocument>,
 ) -> EngineResult<()> {
     for entry in entries.values_mut() {
@@ -196,7 +230,7 @@ fn persist_project_shard(
         entries,
     })
     .map_err(|error| EngineError::new(EngineErrorKind::Internal, error.to_string()))?;
-    crate::config::atomic_write(&shard_path(project), &content)
+    crate::config::atomic_write(path, &content)
         .map_err(|error| EngineError::new(EngineErrorKind::Io, error.to_string()))
 }
 
@@ -261,6 +295,150 @@ mod tests {
 
         assert_eq!(cached_entry(&first).unwrap().document.text, "one");
         assert_eq!(cached_entry(&second).unwrap().document.text, "two");
+    }
+
+    #[test]
+    fn scope_filters_before_hit_cap_without_pruning_the_project_shard() {
+        let suffix = uuid::Uuid::new_v4().to_string();
+        let engine = EngineInstanceId::new("archive-fixture", suffix.as_str()).unwrap();
+        let project = ProjectRef::new(engine.clone(), "work").unwrap();
+        let path = std::env::temp_dir().join(format!("monet-archive-fixture-{suffix}.json"));
+        let sessions: Vec<_> = (0..105)
+            .map(|id| CoreSessionSummary {
+                reference: SessionRef::new(engine.clone(), format!("fixture-{id}")).unwrap(),
+                project: project.clone(),
+                title: None,
+                preview: None,
+                cwd: None,
+                model: None,
+                created_at: None,
+                updated_at: Some("2026-01-01".into()),
+                usage: None,
+                source_meta: Default::default(),
+            })
+            .collect();
+        let ids = HashSet::from(["fixture-102".to_string(), "fixture-104".to_string()]);
+        let result = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&ids),
+            |session| async move {
+                if session.native_id() == "fixture-0" {
+                    return Err(EngineError::new(EngineErrorKind::Io, "synthetic read error"));
+                }
+                Ok(entry(session, "needle").document)
+            },
+        ))
+        .unwrap();
+        assert!(!path.exists(), "cold scoped reads must not publish a partial shard");
+        let selected_bad = HashSet::from(["fixture-0".to_string()]);
+        let error = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&selected_bad),
+            |_| async { Err(EngineError::new(EngineErrorKind::Io, "selected read error")) },
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Io);
+
+        let warm = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&ids),
+            |_| async { panic!("warm scope must not rebuild its documents") },
+        ))
+        .unwrap();
+        assert_eq!(warm, result);
+
+        let mut scoped_hits = Vec::new();
+        super::super::commands::append_search_hits(
+            result,
+            &["needle".to_string()],
+            100,
+            |_| None,
+            &mut scoped_hits,
+        );
+        // The global path still sees and persists all siblings once the
+        // synthetic read error is removed.
+        let all = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            None,
+            |session| async move { Ok(entry(session, "needle").document) },
+        ))
+        .unwrap();
+        assert_eq!(all.len(), 105);
+        let persisted = fs::read_to_string(&path).unwrap();
+        let warm_global = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&ids),
+            |_| async { panic!("global cache must serve scoped reads") },
+        ))
+        .unwrap();
+        assert_eq!(warm_global, warm);
+
+        // Changing a selected document's stamp rebuilds just that document.
+        // An existing full shard remains byte-for-byte intact until global refresh.
+        let mut refreshed_sessions = sessions;
+        refreshed_sessions[102].updated_at = Some("2026-01-02".into());
+        let refreshed = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions.clone(),
+            Some(&ids),
+            |session| async move {
+                assert_eq!(session.native_id(), "fixture-102");
+                Ok(entry(session, "updated needle").document)
+            },
+        ))
+        .unwrap();
+        assert_eq!(refreshed[0].text, "updated needle");
+        assert_eq!(fs::read_to_string(&path).unwrap(), persisted);
+        let global_refresh = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions.clone(),
+            None,
+            |_| async { panic!("all documents have been refreshed in memory") },
+        ))
+        .unwrap();
+        assert_eq!(global_refresh.len(), 105);
+        assert_eq!(global_refresh[102].text, "updated needle");
+        let refreshed_disk = fs::read_to_string(&path).unwrap();
+        assert_ne!(refreshed_disk, persisted);
+        let shard: ShardFile = serde_json::from_str(&refreshed_disk).unwrap();
+        let refreshed_key = SessionRef::new(engine.clone(), "fixture-102").unwrap().storage_key();
+        assert_eq!(shard.entries[&refreshed_key].stamp.as_deref(), Some("2026-01-02"));
+        assert_eq!(shard.entries[&refreshed_key].document.text, "updated needle");
+        refreshed_sessions.remove(0);
+        let pruned = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions,
+            None,
+            |_| async { panic!("remaining documents are already cached") },
+        ))
+        .unwrap();
+        assert_eq!(pruned.len(), 104);
+        let pruned_shard: ShardFile = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(pruned_shard.entries.len(), 104);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            scoped_hits
+                .iter()
+                .map(|hit| hit.session.native_id())
+                .collect::<Vec<_>>(),
+            vec!["fixture-102", "fixture-104"],
+        );
+        assert_eq!(shard.entries.len(), 105);
+        let sibling = SessionRef::new(engine, "fixture-0").unwrap();
+        assert!(shard.entries.contains_key(&sibling.storage_key()));
     }
 
     #[test]

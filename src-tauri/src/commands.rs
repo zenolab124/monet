@@ -1275,6 +1275,7 @@ pub async fn smart_search(
                 text: terms.clone(),
                 instance: None,
                 limit: Some(100),
+                session_ids: None,
             })
             .await
             .map_err(|error| error.to_string())?;

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use super::core::*;
 use super::system::{self, EngineInitializationError};
@@ -20,6 +20,9 @@ pub struct EngineSearchQuery {
     pub text: String,
     pub instance: Option<EngineInstanceId>,
     pub limit: Option<usize>,
+    /// Optional Archive membership, in the requested engine instance's native IDs.
+    /// An explicit empty set is never a global search.
+    pub session_ids: Option<HashSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -219,16 +222,22 @@ pub async fn engine_resolve_asset(
 
 #[tauri::command]
 pub async fn engine_search(query: EngineSearchQuery) -> EngineResult<Vec<EngineSearchHit>> {
-    let system = system::get()?;
     let needles: Vec<_> = query
         .text
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|value| !value.is_empty())
         .collect();
-    if needles.is_empty() {
+    if needles.is_empty() || query.session_ids.as_ref().is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
     }
+    if query.session_ids.is_some() && query.instance.is_none() {
+        return Err(EngineError::new(
+            EngineErrorKind::Protocol,
+            "scoped search requires an engine instance",
+        ));
+    }
+    let system = system::get()?;
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let descriptors = system.registry().descriptors();
     let mut hits = Vec::new();
@@ -262,44 +271,30 @@ pub async fn engine_search(query: EngineSearchQuery) -> EngineResult<Vec<EngineS
                         .and_then(|metadata| metadata.deleted)
                         .unwrap_or(false)
                 });
-                let documents =
-                    super::search::documents_for_project(source, project_reference, sessions)
-                        .await?;
-                for mut document in documents {
-                    let metadata = crate::metadata::metadata_for_ref(&document.session);
-                    if let Some(title) = metadata.as_ref().and_then(|value| value.title.clone()) {
-                        document.title = Some(title);
-                    }
-                    let searchable = format!(
-                        "{}\n{}\n{}\n{}",
-                        document.title.as_deref().unwrap_or_default(),
-                        document.text,
-                        metadata
-                            .as_ref()
-                            .and_then(|value| value.tags.as_ref())
-                            .map(|values| values.join(" "))
-                            .unwrap_or_default(),
-                        metadata
-                            .as_ref()
-                            .and_then(|value| value.summary.as_deref())
-                            .unwrap_or_default(),
-                    );
-                    let positions: Option<Vec<_>> = needles
+                if query.session_ids.as_ref().is_some_and(|ids| {
+                    !sessions
                         .iter()
-                        .map(|needle| folded_match_position(&searchable, needle))
-                        .collect();
-                    let Some(position) = positions.and_then(|values| values.into_iter().min())
-                    else {
-                        continue;
-                    };
-                    engine_hits.push(EngineSearchHit {
-                        session: document.session,
-                        title: document.title,
-                        snippet: text_window(&searchable, position),
-                    });
-                    if engine_hits.len() >= remaining {
-                        return Ok(engine_hits);
-                    }
+                        .any(|session| ids.contains(session.reference.native_id()))
+                }) {
+                    continue;
+                }
+                // Give the cache full project membership; a subset would prune the persisted shard.
+                let documents = super::search::documents_for_project(
+                    source,
+                    project_reference,
+                    sessions,
+                    query.session_ids.as_ref(),
+                )
+                .await?;
+                append_search_hits(
+                    documents,
+                    &needles,
+                    remaining,
+                    crate::metadata::metadata_for_ref,
+                    &mut engine_hits,
+                );
+                if engine_hits.len() >= remaining {
+                    return Ok(engine_hits);
                 }
             }
             Ok(engine_hits)
@@ -333,6 +328,51 @@ pub async fn engine_search(query: EngineSearchQuery) -> EngineResult<Vec<EngineS
         }
     }
     Ok(hits)
+}
+
+pub(super) fn append_search_hits(
+    documents: Vec<SearchDocument>,
+    needles: &[String],
+    limit: usize,
+    metadata_for_ref: impl Fn(&SessionRef) -> Option<crate::metadata::SessionMeta>,
+    hits: &mut Vec<EngineSearchHit>,
+) {
+    for mut document in documents {
+        let metadata = metadata_for_ref(&document.session);
+        if let Some(title) = metadata.as_ref().and_then(|value| value.title.clone()) {
+            document.title = Some(title);
+        }
+        let searchable = format!(
+            "{}\n{}\n{}\n{}",
+            document.title.as_deref().unwrap_or_default(),
+            document.text,
+            metadata
+                .as_ref()
+                .and_then(|value| value.tags.as_ref())
+                .map(|values| values.join(" "))
+                .unwrap_or_default(),
+            metadata
+                .as_ref()
+                .and_then(|value| value.summary.as_deref())
+                .unwrap_or_default(),
+        );
+        let positions: Option<Vec<_>> = needles
+            .iter()
+            .map(|needle| folded_match_position(&searchable, needle))
+            .collect();
+        let Some(position) = positions.and_then(|values| values.into_iter().min())
+        else {
+            continue;
+        };
+        hits.push(EngineSearchHit {
+            session: document.session,
+            title: document.title,
+            snippet: text_window(&searchable, position),
+        });
+        if hits.len() >= limit {
+            return;
+        }
+    }
 }
 
 fn disabled_health(descriptor: EngineDescriptor) -> EngineHealth {
@@ -575,6 +615,50 @@ fn text_window(text: &str, byte_position: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_search_scope_deserializes_and_rejects_global_fallback() {
+        let omitted: EngineSearchQuery = serde_json::from_value(
+            serde_json::json!({ "text": "needle" }),
+        )
+        .unwrap();
+        assert!(omitted.session_ids.is_none());
+
+        let empty: EngineSearchQuery = serde_json::from_value(
+            serde_json::json!({ "text": "needle", "sessionIds": [] }),
+        )
+        .unwrap();
+        assert!(empty.session_ids.as_ref().unwrap().is_empty());
+        assert!(tauri::async_runtime::block_on(engine_search(empty))
+            .unwrap()
+            .is_empty());
+
+        let scoped: EngineSearchQuery = serde_json::from_value(
+            serde_json::json!({ "text": "needle", "sessionIds": ["chosen", "chosen"] }),
+        )
+        .unwrap();
+        assert_eq!(scoped.session_ids.as_ref().unwrap().len(), 1);
+        let error = tauri::async_runtime::block_on(engine_search(scoped)).unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Protocol);
+    }
+
+    #[test]
+    fn engine_search_unscoped_matches_still_respect_hit_limit() {
+        let engine = EngineInstanceId::new("fixture", "local").unwrap();
+        let docs: Vec<_> = (0..105)
+            .map(|id| SearchDocument {
+                session: SessionRef::new(engine.clone(), format!("id-{id}")).unwrap(),
+                title: None,
+                text: "test needle text".into(),
+            })
+            .collect();
+        let needles = vec!["needle".into()];
+        let mut global = Vec::new();
+        append_search_hits(docs, &needles, 100, |_| None, &mut global);
+        assert_eq!(global.len(), 100);
+        assert_eq!(global.last().unwrap().session.native_id(), "id-99");
+
+    }
 
     #[test]
     fn snippets_remain_on_utf8_boundaries() {
