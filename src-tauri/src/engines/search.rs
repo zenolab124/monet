@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -46,8 +47,26 @@ pub async fn documents_for_project(
     source: &dyn SessionSource,
     project: ProjectRef,
     sessions: Vec<CoreSessionSummary>,
+    session_ids: Option<&HashSet<String>>,
 ) -> EngineResult<Vec<SearchDocument>> {
-    load_project_shard(&project);
+    let path = shard_path(&project);
+    cache_project_documents(&project, &path, sessions, session_ids, |session| {
+        source.build_search_document(session)
+    })
+    .await
+}
+
+async fn cache_project_documents<F>(
+    project: &ProjectRef,
+    path: &Path,
+    sessions: Vec<CoreSessionSummary>,
+    session_ids: Option<&HashSet<String>>,
+    build_document: impl Fn(SessionRef) -> F,
+) -> EngineResult<Vec<SearchDocument>>
+where
+    F: Future<Output = EngineResult<SearchDocument>>,
+{
+    load_project_shard(project, path);
     let mut documents = Vec::with_capacity(sessions.len());
     let mut shard_entries = HashMap::with_capacity(sessions.len());
     let mut changed = false;
@@ -58,7 +77,7 @@ pub async fn documents_for_project(
         let entry = match cached_entry(&session) {
             Some(entry) if cache_entry_matches(&entry, stamp.as_deref()) => entry,
             _ => {
-                let mut document = source.build_search_document(session.clone()).await?;
+                let mut document = build_document(session.clone()).await?;
                 if document.text.chars().count() > MAX_DOCUMENT_CHARS {
                     document.text = document.text.chars().take(MAX_DOCUMENT_CHARS).collect();
                 }
@@ -71,12 +90,15 @@ pub async fn documents_for_project(
             }
         };
         insert(session.clone(), entry.clone());
-        documents.push(entry.document.clone());
+        // Filter hits, not the persisted shard membership.
+        if session_ids.map_or(true, |ids| ids.contains(session.native_id())) {
+            documents.push(entry.document.clone());
+        }
         shard_entries.insert(session.storage_key(), entry);
     }
 
-    if changed || project_members_changed(&project, &shard_entries) {
-        persist_project_shard(&project, shard_entries)?;
+    if changed || project_members_changed(project, path, &shard_entries) {
+        persist_project_shard(project, path, shard_entries)?;
     }
     Ok(documents)
 }
@@ -141,7 +163,7 @@ fn remove(cache: &mut SearchCache, session: &SessionRef) {
     cache.order.retain(|candidate| candidate != session);
 }
 
-fn load_project_shard(project: &ProjectRef) {
+fn load_project_shard(project: &ProjectRef, path: &Path) {
     {
         let mut guard = CACHE.lock().unwrap_or_else(|error| error.into_inner());
         let cache = guard.get_or_insert_with(SearchCache::default);
@@ -149,7 +171,7 @@ fn load_project_shard(project: &ProjectRef) {
             return;
         }
     }
-    let Some(shard) = fs::read_to_string(shard_path(project))
+    let Some(shard) = fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<ShardFile>(&content).ok())
         .filter(|shard| {
@@ -169,9 +191,10 @@ fn load_project_shard(project: &ProjectRef) {
 
 fn project_members_changed(
     project: &ProjectRef,
+    path: &Path,
     current: &HashMap<String, CachedDocument>,
 ) -> bool {
-    fs::read_to_string(shard_path(project))
+    fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<ShardFile>(&content).ok())
         .map(|shard| {
@@ -185,6 +208,7 @@ fn project_members_changed(
 
 fn persist_project_shard(
     project: &ProjectRef,
+    path: &Path,
     mut entries: HashMap<String, CachedDocument>,
 ) -> EngineResult<()> {
     for entry in entries.values_mut() {
@@ -196,7 +220,7 @@ fn persist_project_shard(
         entries,
     })
     .map_err(|error| EngineError::new(EngineErrorKind::Internal, error.to_string()))?;
-    crate::config::atomic_write(&shard_path(project), &content)
+    crate::config::atomic_write(path, &content)
         .map_err(|error| EngineError::new(EngineErrorKind::Io, error.to_string()))
 }
 
@@ -261,6 +285,58 @@ mod tests {
 
         assert_eq!(cached_entry(&first).unwrap().document.text, "one");
         assert_eq!(cached_entry(&second).unwrap().document.text, "two");
+    }
+
+    #[test]
+    fn scope_filters_before_hit_cap_without_pruning_the_project_shard() {
+        let suffix = uuid::Uuid::new_v4().to_string();
+        let engine = EngineInstanceId::new("archive-fixture", suffix.as_str()).unwrap();
+        let project = ProjectRef::new(engine.clone(), "work").unwrap();
+        let path = std::env::temp_dir().join(format!("monet-archive-fixture-{suffix}.json"));
+        let sessions: Vec<_> = (0..105)
+            .map(|id| CoreSessionSummary {
+                reference: SessionRef::new(engine.clone(), format!("fixture-{id}")).unwrap(),
+                project: project.clone(),
+                title: None,
+                preview: None,
+                cwd: None,
+                model: None,
+                created_at: None,
+                updated_at: Some("2026-01-01".into()),
+                usage: None,
+                source_meta: Default::default(),
+            })
+            .collect();
+        let ids = HashSet::from(["fixture-102".to_string(), "fixture-104".to_string()]);
+        let result = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions,
+            Some(&ids),
+            |session| async move { Ok(entry(session, "needle").document) },
+        ))
+        .unwrap();
+        let mut scoped_hits = Vec::new();
+        super::super::commands::append_search_hits(
+            result,
+            &["needle".to_string()],
+            100,
+            |_| None,
+            &mut scoped_hits,
+        );
+        let persisted = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let shard: ShardFile = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            scoped_hits
+                .iter()
+                .map(|hit| hit.session.native_id())
+                .collect::<Vec<_>>(),
+            vec!["fixture-102", "fixture-104"],
+        );
+        assert_eq!(shard.entries.len(), 105);
+        let sibling = SessionRef::new(engine, "fixture-0").unwrap();
+        assert!(shard.entries.contains_key(&sibling.storage_key()));
     }
 
     #[test]
