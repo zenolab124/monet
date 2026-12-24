@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use super::core::*;
 use super::system::{self, EngineInitializationError};
@@ -20,6 +20,9 @@ pub struct EngineSearchQuery {
     pub text: String,
     pub instance: Option<EngineInstanceId>,
     pub limit: Option<usize>,
+    /// Optional Archive membership, in the requested engine instance's native IDs.
+    /// An explicit empty set is never a global search.
+    pub session_ids: Option<HashSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -219,16 +222,22 @@ pub async fn engine_resolve_asset(
 
 #[tauri::command]
 pub async fn engine_search(query: EngineSearchQuery) -> EngineResult<Vec<EngineSearchHit>> {
-    let system = system::get()?;
     let needles: Vec<_> = query
         .text
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|value| !value.is_empty())
         .collect();
-    if needles.is_empty() {
+    if needles.is_empty() || query.session_ids.as_ref().is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
     }
+    if query.session_ids.is_some() && query.instance.is_none() {
+        return Err(EngineError::new(
+            EngineErrorKind::Protocol,
+            "scoped search requires an engine instance",
+        ));
+    }
+    let system = system::get()?;
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let descriptors = system.registry().descriptors();
     let mut hits = Vec::new();
@@ -262,10 +271,23 @@ pub async fn engine_search(query: EngineSearchQuery) -> EngineResult<Vec<EngineS
                         .and_then(|metadata| metadata.deleted)
                         .unwrap_or(false)
                 });
+                if query.session_ids.as_ref().is_some_and(|ids| {
+                    !sessions
+                        .iter()
+                        .any(|session| ids.contains(session.reference.native_id()))
+                }) {
+                    continue;
+                }
+                // Give the cache full project membership; a subset would prune the persisted shard.
                 let documents =
                     super::search::documents_for_project(source, project_reference, sessions)
                         .await?;
                 for mut document in documents {
+                    if query.session_ids.as_ref().is_some_and(|ids| {
+                        !ids.contains(document.session.native_id())
+                    }) {
+                        continue;
+                    }
                     let metadata = crate::metadata::metadata_for_ref(&document.session);
                     if let Some(title) = metadata.as_ref().and_then(|value| value.title.clone()) {
                         document.title = Some(title);

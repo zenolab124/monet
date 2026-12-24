@@ -7,10 +7,23 @@ import UnifiedSessionDetail from '@/components/session/UnifiedSessionDetail.vue'
 import { useUiState } from '@/composables/useUiState'
 import { useProjects } from '@/composables/useProjects'
 import { useSessions } from '@/composables/useSessions'
+import { useSearch } from '@/composables/useSearch'
+import { useArchiveSearch } from '@/composables/useArchiveSearch'
 
-const { sidebarsCollapsed, projectSidebarWidth, sessionListWidth } = useUiState()
-const { projects } = useProjects()
-const { selectedSessionId } = useSessions()
+const { sidebarsCollapsed, projectSidebarWidth, sessionListWidth, activeSection } = useUiState()
+const { projects, filteredSessions } = useProjects()
+const { selectedSessionId, selectSession, filterAndSort } = useSessions()
+const { pendingScrollTarget } = useSearch()
+const { query, hits, active, searching, failed, partial, noSearchableSessions } = useArchiveSearch(
+  computed(() => filterAndSort(filteredSessions.value)),
+  computed(() => activeSection.value === 'sessions'),
+)
+
+function openSearchResult(id: string) {
+  if (!hits.value.some(hit => hit.id === id)) return
+  pendingScrollTarget.value = null
+  selectSession(id)
+}
 const selectedSession = computed(() => projects.value
   .flatMap(project => project.sessions)
   .find(session => session.id === selectedSessionId.value) ?? null)
@@ -84,11 +97,42 @@ onUnmounted(() => {
     />
 
     <section
-      class="shrink-0 overflow-hidden"
+      class="shrink-0 overflow-hidden flex flex-col min-h-0"
       :class="{ 'sidebar-collapsible': !isResizing }"
       :style="{ width: displaySessionListWidth }"
     >
-      <SessionList />
+      <div class="shrink-0 px-2 pt-2 pb-1 flex gap-1">
+        <input
+          v-model="query"
+          type="search"
+          class="w-full min-w-0 rounded border border-input bg-card p-1.5 text-xs"
+          :aria-label="$t('archive.keywordSearch')"
+          :placeholder="$t('archive.keywordSearch')"
+        />
+        <button v-if="active" type="button" class="text-xs px-1" @click="query = ''">
+          {{ $t('common.clear') }}
+        </button>
+      </div>
+      <div v-show="!active" class="flex-1 min-h-0 overflow-hidden"><SessionList /></div>
+      <div v-if="active" class="flex-1 min-h-0 overflow-auto p-2">
+        <div class="text-xs text-muted-foreground pb-2" aria-live="polite">
+          {{ searching ? $t('archive.keywordSearching')
+            : failed ? $t('archive.keywordFailed')
+            : noSearchableSessions ? $t('archive.keywordNoLocal')
+            : $t('archive.keywordResults', { count: hits.length }) }}
+          <span v-if="partial">{{ $t('archive.keywordPartial') }}</span>
+        </div>
+        <button
+          v-for="hit in hits" :key="hit.id" type="button"
+          class="block w-full mb-1 p-2 rounded text-left border border-border text-xs hover:bg-muted"
+          :aria-current="selectedSessionId === hit.id ? 'true' : undefined"
+          @click="openSearchResult(hit.id)"
+        >
+          <span class="block truncate font-medium">{{ hit.title || hit.id }}</span>
+          <span v-if="hit.engine" class="block text-muted-foreground">{{ hit.engine }}</span>
+          <span class="block break-words text-muted-foreground">{{ hit.snippet }}</span>
+        </button>
+      </div>
     </section>
 
     <div
