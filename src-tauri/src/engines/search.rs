@@ -67,12 +67,17 @@ where
     F: Future<Output = EngineResult<SearchDocument>>,
 {
     load_project_shard(project, path);
-    let mut documents = Vec::with_capacity(sessions.len());
-    let mut shard_entries = HashMap::with_capacity(sessions.len());
+    let mut documents = Vec::with_capacity(
+        session_ids.map_or(sessions.len(), |ids| ids.len().min(sessions.len())),
+    );
+    let mut shard_entries = HashMap::new();
     let mut changed = false;
 
     for summary in sessions {
         let session = summary.reference;
+        if session_ids.is_some_and(|ids| !ids.contains(session.native_id())) {
+            continue;
+        }
         let stamp = summary.updated_at;
         let entry = match cached_entry(&session) {
             Some(entry) if cache_entry_matches(&entry, stamp.as_deref()) => entry,
@@ -90,14 +95,15 @@ where
             }
         };
         insert(session.clone(), entry.clone());
-        // Filter hits, not the persisted shard membership.
-        if session_ids.map_or(true, |ids| ids.contains(session.native_id())) {
-            documents.push(entry.document.clone());
+        documents.push(entry.document.clone());
+        if session_ids.is_none() {
+            shard_entries.insert(session.storage_key(), entry);
         }
-        shard_entries.insert(session.storage_key(), entry);
     }
 
-    if changed || project_members_changed(project, path, &shard_entries) {
+    // Scoped reads may populate the in-memory cache, but are not a complete
+    // project inventory. Leave its persisted shard untouched.
+    if session_ids.is_none() && (changed || project_shard_changed(project, path, &shard_entries)) {
         persist_project_shard(project, path, shard_entries)?;
     }
     Ok(documents)
@@ -189,7 +195,7 @@ fn load_project_shard(project: &ProjectRef, path: &Path) {
     }
 }
 
-fn project_members_changed(
+fn project_shard_changed(
     project: &ProjectRef,
     path: &Path,
     current: &HashMap<String, CachedDocument>,
@@ -200,8 +206,12 @@ fn project_members_changed(
         .map(|shard| {
             shard.version != CACHE_VERSION
                 || shard.project_key != project.storage_key()
-                || shard.entries.keys().collect::<HashSet<_>>()
-                    != current.keys().collect::<HashSet<_>>()
+                || shard.entries.len() != current.len()
+                || current.iter().any(|(key, entry)| {
+                    shard.entries.get(key).map_or(true, |persisted| {
+                        persisted.stamp != entry.stamp || persisted.document != entry.document
+                    })
+                })
         })
         .unwrap_or(true)
 }
@@ -311,11 +321,38 @@ mod tests {
         let result = tauri::async_runtime::block_on(cache_project_documents(
             &project,
             &path,
-            sessions,
+            sessions.clone(),
             Some(&ids),
-            |session| async move { Ok(entry(session, "needle").document) },
+            |session| async move {
+                if session.native_id() == "fixture-0" {
+                    return Err(EngineError::new(EngineErrorKind::Io, "synthetic read error"));
+                }
+                Ok(entry(session, "needle").document)
+            },
         ))
         .unwrap();
+        assert!(!path.exists(), "cold scoped reads must not publish a partial shard");
+        let selected_bad = HashSet::from(["fixture-0".to_string()]);
+        let error = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&selected_bad),
+            |_| async { Err(EngineError::new(EngineErrorKind::Io, "selected read error")) },
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, EngineErrorKind::Io);
+
+        let warm = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&ids),
+            |_| async { panic!("warm scope must not rebuild its documents") },
+        ))
+        .unwrap();
+        assert_eq!(warm, result);
+
         let mut scoped_hits = Vec::new();
         super::super::commands::append_search_hits(
             result,
@@ -324,9 +361,74 @@ mod tests {
             |_| None,
             &mut scoped_hits,
         );
+        // The global path still sees and persists all siblings once the
+        // synthetic read error is removed.
+        let all = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            None,
+            |session| async move { Ok(entry(session, "needle").document) },
+        ))
+        .unwrap();
+        assert_eq!(all.len(), 105);
         let persisted = fs::read_to_string(&path).unwrap();
+        let warm_global = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            sessions.clone(),
+            Some(&ids),
+            |_| async { panic!("global cache must serve scoped reads") },
+        ))
+        .unwrap();
+        assert_eq!(warm_global, warm);
+
+        // Changing a selected document's stamp rebuilds just that document.
+        // An existing full shard remains byte-for-byte intact until global refresh.
+        let mut refreshed_sessions = sessions;
+        refreshed_sessions[102].updated_at = Some("2026-01-02".into());
+        let refreshed = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions.clone(),
+            Some(&ids),
+            |session| async move {
+                assert_eq!(session.native_id(), "fixture-102");
+                Ok(entry(session, "updated needle").document)
+            },
+        ))
+        .unwrap();
+        assert_eq!(refreshed[0].text, "updated needle");
+        assert_eq!(fs::read_to_string(&path).unwrap(), persisted);
+        let global_refresh = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions.clone(),
+            None,
+            |_| async { panic!("all documents have been refreshed in memory") },
+        ))
+        .unwrap();
+        assert_eq!(global_refresh.len(), 105);
+        assert_eq!(global_refresh[102].text, "updated needle");
+        let refreshed_disk = fs::read_to_string(&path).unwrap();
+        assert_ne!(refreshed_disk, persisted);
+        let shard: ShardFile = serde_json::from_str(&refreshed_disk).unwrap();
+        let refreshed_key = SessionRef::new(engine.clone(), "fixture-102").unwrap().storage_key();
+        assert_eq!(shard.entries[&refreshed_key].stamp.as_deref(), Some("2026-01-02"));
+        assert_eq!(shard.entries[&refreshed_key].document.text, "updated needle");
+        refreshed_sessions.remove(0);
+        let pruned = tauri::async_runtime::block_on(cache_project_documents(
+            &project,
+            &path,
+            refreshed_sessions,
+            None,
+            |_| async { panic!("remaining documents are already cached") },
+        ))
+        .unwrap();
+        assert_eq!(pruned.len(), 104);
+        let pruned_shard: ShardFile = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(pruned_shard.entries.len(), 104);
         fs::remove_file(&path).unwrap();
-        let shard: ShardFile = serde_json::from_str(&persisted).unwrap();
         assert_eq!(
             scoped_hits
                 .iter()
