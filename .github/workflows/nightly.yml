@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.check.outputs.skip }}
       version: ${{ steps.ver.outputs.version }}

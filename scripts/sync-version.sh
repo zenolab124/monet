@@ -9,7 +9,16 @@ VERSION="${npm_package_version:?}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 # tauri.conf.json
-sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"${VERSION}\"/" "$DIR/src-tauri/tauri.conf.json"
+python3 - "$DIR/src-tauri/tauri.conf.json" "$VERSION" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+path, version = Path(sys.argv[1]), sys.argv[2]
+s = path.read_text()
+s2, count = re.subn(r'(^  "version": )"[^"]*"', lambda m: m[1] + json.dumps(version), s, count=1, flags=re.M)
+if count != 1 or json.loads(s2).get("version") != version:
+    sys.exit("tauri.conf.json version field not found at the expected location")
+path.write_text(s2)
+PYEOF
 
 # Cargo.toml（只改首个 version = 即 [package] 区的，不动依赖版本）。
 # 不用 sed "0,/re/"——那是 GNU 语法，BSD sed 静默不作为且退出码 0，
@@ -34,8 +43,8 @@ python3 - "$DIR/src-tauri/Cargo.lock" "$VERSION" <<'PYEOF'
 import re, sys
 path, version = sys.argv[1], sys.argv[2]
 s = open(path).read()
-s2 = re.sub(r'(name = "app"\nversion = )"[^"]*"', rf'\1"{version}"', s, count=1)
-if s == s2:
+s2, count = re.subn(r'(name = "app"\nversion = )"[^"]*"', rf'\1"{version}"', s, count=1)
+if count != 1:
     sys.exit('Cargo.lock 中未找到 app 包条目')
 open(path, 'w').write(s2)
 PYEOF
